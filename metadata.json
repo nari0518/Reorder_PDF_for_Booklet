@@ -1,0 +1,5 @@
+{
+  "name": "PDF並び替え＆小冊子作成",
+  "description": "PDFからページ番号を抽出し、見開きスキャンを分割し、ページを並び替えて単一ページや新しい小冊子を生成します。",
+  "requestFramePermissions": []
+}
