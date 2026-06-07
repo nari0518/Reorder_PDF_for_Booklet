@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Upload, FileText, Settings, Loader2, CheckCircle, Download, ChevronRight, ChevronLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { extractPages, generatePdf, PageData } from '@/lib/pdf-utils';
@@ -26,6 +26,11 @@ async function analyzePage(base64Image: string): Promise<number> {
 }
 
 export default function App() {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
   const [file, setFile] = useState<File | null>(null);
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
   
@@ -126,6 +131,10 @@ export default function App() {
       setStep(4);
     }
   };
+
+  if (!mounted) {
+    return <div className="min-h-screen bg-stone-50 text-stone-900 font-sans" />;
+  }
 
   return (
     <div className="min-h-screen bg-stone-50 text-stone-900 font-sans selection:bg-indigo-100 selection:text-indigo-900">

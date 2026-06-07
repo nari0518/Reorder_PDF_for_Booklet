@@ -21,7 +21,6 @@ const nextConfig: NextConfig = {
   },
   output: 'standalone',
   transpilePackages: ['motion'],
-  serverExternalPackages: ['pdfjs-dist'],
   webpack: (config, {dev}) => {
     config.resolve.alias.canvas = false;
     if (dev && process.env.DISABLE_HMR === 'true') {
