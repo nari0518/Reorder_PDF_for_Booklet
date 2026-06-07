@@ -1,5 +1,8 @@
 {
   "name": "PDF並び替え＆小冊子作成",
-  "description": "PDFからページ番号を抽出し、見開きスキャンを分割し、ページを並び替えて単一ページや新しい小冊子を生成します。",
-  "requestFramePermissions": []
+  "description": "PDFのページを分析し、自動で順番通りに並び替えたり、A3見開き・小冊子中綴じ用に再構成したり、不要なページを削除可能なツールです。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

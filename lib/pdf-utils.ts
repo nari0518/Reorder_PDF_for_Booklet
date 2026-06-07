@@ -9,13 +9,52 @@ export type PageData = {
   confirmedNumber: number;
 };
 
+function loadPdfJS(): Promise<any> {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined') {
+      reject(new Error('Browser environment only'));
+      return;
+    }
+    const win = window as any;
+    if (win.pdfjsLib) {
+      resolve(win.pdfjsLib);
+      return;
+    }
+
+    // Check if script element is already added
+    const existing = document.getElementById('pdfjs-cdn-script');
+    if (existing) {
+      const handleLoad = () => resolve(win.pdfjsLib);
+      const handleError = (e: any) => reject(e);
+      existing.addEventListener('load', handleLoad);
+      existing.addEventListener('error', handleError);
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.id = 'pdfjs-cdn-script';
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    script.async = true;
+    script.onload = () => {
+      const pdfjsLib = win.pdfjsLib;
+      if (pdfjsLib) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        resolve(pdfjsLib);
+      } else {
+        reject(new Error('pdfjsLib not found on window object after load'));
+      }
+    };
+    script.onerror = (err) => reject(err);
+    document.head.appendChild(script);
+  });
+}
+
 export async function extractPages(
   file: File,
   splitBooklet: boolean,
   onProgress: (current: number, total: number) => void
 ): Promise<PageData[]> {
-  const pdfjsLib = await import('pdfjs-dist');
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js`;
+  const pdfjsLib = await loadPdfJS();
 
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;

@@ -3,7 +3,7 @@ import './globals.css'; // Global styles
 
 export const metadata: Metadata = {
   title: 'PDF並び替え＆小冊子作成',
-  description: 'PDFのページを抽出し、ページ番号を自動検出して並び替えるツールです。',
+  description: 'PDF並び替え＆小冊子作成',
 };
 
 export default function RootLayout({children}: {children: React.ReactNode}) {

@@ -4,29 +4,21 @@ import { useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Upload, FileText, Settings, Loader2, CheckCircle, Download, ChevronRight, ChevronLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { extractPages, generatePdf, PageData } from '@/lib/pdf-utils';
-import { GoogleGenAI } from '@google/genai';
-
-const ai = new GoogleGenAI({ apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY });
 
 async function analyzePage(base64Image: string): Promise<number> {
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [
-        {
-          inlineData: {
-            data: base64Image.split(',')[1],
-            mimeType: 'image/jpeg',
-          }
-        },
-        {
-          text: 'Find the page number printed on this page. It is usually at the bottom or top corner. Return ONLY the integer number. If you cannot find any page number, return -1.'
-        }
-      ]
+    const response = await fetch('/api/analyze-page', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ base64Image }),
     });
-    const text = response.text?.trim() || '-1';
-    const num = parseInt(text, 10);
-    return isNaN(num) ? -1 : num;
+    if (!response.ok) {
+      throw new Error('API Request failed');
+    }
+    const data = await response.json();
+    return typeof data.pageNumber === 'number' ? data.pageNumber : -1;
   } catch (e) {
     console.error(e);
     return -1;
@@ -206,7 +198,7 @@ export default function App() {
                 <div className="p-8 space-y-8">
                   <section>
                     <h4 className="text-sm font-semibold uppercase tracking-wider text-stone-500 mb-4 flex items-center gap-2">
-                      <Settings size={16} /> 入力設定
+                       入力設定
                     </h4>
                     <label className="flex items-start gap-3 p-4 rounded-xl border border-stone-200 hover:bg-stone-50 cursor-pointer transition-colors">
                       <input 
@@ -224,7 +216,7 @@ export default function App() {
 
                   <section>
                     <h4 className="text-sm font-semibold uppercase tracking-wider text-stone-500 mb-4 flex items-center gap-2">
-                      <Settings size={16} /> 出力設定
+                       出力設定
                     </h4>
                     
                     <div className="space-y-4">
@@ -300,7 +292,7 @@ export default function App() {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-4 rounded-xl border border-stone-200 shadow-sm sticky top-20 z-10">
                 <div>
                   <h2 className="text-lg font-semibold">ページ順序の確認</h2>
-                  <p className="text-sm text-stone-500">検出されたページ番号を確認してください。必要に応じて編集できます。</p>
+                  <p className="text-sm text-stone-500">検出されたページ番号を確認してください。必要に応じて編集・削除できます。</p>
                 </div>
                 <div className="flex items-center gap-3">
                   <button 
@@ -325,7 +317,7 @@ export default function App() {
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img 
                         src={page.thumbnailUrl} 
-                        alt={`ページ ${page.confirmedNumber}`} 
+                        alt={`Page ${page.confirmedNumber}`} 
                         className="w-full h-full object-contain"
                       />
                       <div className="absolute top-2 left-2 bg-black/60 text-white text-[10px] font-mono px-1.5 py-0.5 rounded backdrop-blur-sm">
@@ -374,7 +366,7 @@ export default function App() {
               <div className="flex flex-col gap-3">
                 <a 
                   href={resultUrl!} 
-                  download={`並び替え済み_${file?.name}`}
+                  download={`reordered_${file?.name}`}
                   className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-3 rounded-xl font-medium flex items-center justify-center gap-2 transition-colors"
                 >
                   <Download size={20} /> PDFをダウンロード
