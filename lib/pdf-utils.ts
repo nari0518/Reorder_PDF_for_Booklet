@@ -1,4 +1,5 @@
 import { PDFDocument, degrees } from 'pdf-lib';
+import { findPageNumberInTextItems, type PageNumberSource, type TextItemLike } from './page-number';
 
 export type PageData = {
   id: string;
@@ -6,6 +7,10 @@ export type PageData = {
   part: 'full' | 'left' | 'right';
   thumbnailUrl: string;
   detectedNumber: number;
+  /** 検出方法: テキストレイヤー / OCR / 未検出 */
+  detectionSource: PageNumberSource;
+  /** 検出の確信度 0-100 (未検出は null) */
+  detectionConfidence: number | null;
   confirmedNumber: number;
 };
 
@@ -49,6 +54,51 @@ function loadPdfJS(): Promise<any> {
   });
 }
 
+/**
+ * PDF のテキストレイヤーからページ番号候補を探す。
+ * デジタル PDF なら OCR より高速・正確なので最初に試す。
+ * 返り値はページ全体 (分割前) の座標系でのアイテム列。
+ */
+async function extractTextItems(page: any, viewport: any): Promise<TextItemLike[]> {
+  try {
+    const textContent = await page.getTextContent();
+    const items: TextItemLike[] = [];
+    for (const item of textContent.items ?? []) {
+      if (!item || typeof item.str !== 'string' || !item.str.trim()) continue;
+      if (!Array.isArray(item.transform)) continue;
+      const [vx, vy] = viewport.convertToViewportPoint(item.transform[4], item.transform[5]);
+      items.push({
+        text: item.str,
+        centerX: vx / viewport.width,
+        centerY: vy / viewport.height,
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+/** テキストアイテム列から、対象範囲 (全体/左半分/右半分) のページ番号を検出する */
+function detectFromTextItems(
+  items: TextItemLike[],
+  part: 'full' | 'left' | 'right',
+): { detectedNumber: number; detectionSource: PageNumberSource; detectionConfidence: number | null } {
+  const scoped = items
+    .filter((item) => part === 'full' || (part === 'left' ? item.centerX < 0.5 : item.centerX >= 0.5))
+    .map((item) => ({
+      ...item,
+      centerX: part === 'full' ? item.centerX : part === 'left' ? item.centerX * 2 : (item.centerX - 0.5) * 2,
+    }));
+  const candidate = findPageNumberInTextItems(scoped);
+  if (!candidate) return { detectedNumber: -1, detectionSource: 'none', detectionConfidence: null };
+  return {
+    detectedNumber: candidate.value,
+    detectionSource: 'text-layer',
+    detectionConfidence: Math.round(candidate.confidence),
+  };
+}
+
 export async function extractPages(
   file: File,
   splitBooklet: boolean,
@@ -74,6 +124,9 @@ export async function extractPages(
 
     await page.render({ canvasContext: context, viewport }).promise;
 
+    // テキストレイヤーがあれば OCR より先にページ番号を拾う
+    const textItems = await extractTextItems(page, viewport);
+
     if (splitBooklet) {
       // Left half
       const leftCanvas = document.createElement('canvas');
@@ -93,7 +146,7 @@ export async function extractPages(
         originalPageIndex: i - 1,
         part: 'left',
         thumbnailUrl: leftDataUrl,
-        detectedNumber: -1,
+        ...detectFromTextItems(textItems, 'left'),
         confirmedNumber: -1,
       });
 
@@ -115,7 +168,7 @@ export async function extractPages(
         originalPageIndex: i - 1,
         part: 'right',
         thumbnailUrl: rightDataUrl,
-        detectedNumber: -1,
+        ...detectFromTextItems(textItems, 'right'),
         confirmedNumber: -1,
       });
     } else {
@@ -128,7 +181,7 @@ export async function extractPages(
         originalPageIndex: i - 1,
         part: 'full',
         thumbnailUrl: dataUrl,
-        detectedNumber: -1,
+        ...detectFromTextItems(textItems, 'full'),
         confirmedNumber: -1,
       });
     }
