@@ -1,20 +1,26 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# PDF並び替え＆小冊子作成
 
-# Run and deploy your AI Studio app
+PDF の各ページに印字されたページ番号（ノンブル）を検出して自動で並び替え、単一ページ／A3見開き／小冊子（中綴じ）面付けの PDF を生成する Web アプリです。
 
-This contains everything you need to run your app locally.
+## ページ番号の検出方法
 
-View your app in AI Studio: https://ai.studio/apps/fcb446e6-838f-40e3-9db6-e9c36d4573e4
+外部 AI API は使わず、キー不要・ブラウザ内完結で検出します。
 
-## Run Locally
+1. **テキストレイヤー**: PDF にテキストが埋め込まれていれば、ページ上端・下端の帯から数字を拾います（高速・正確）。
+2. **OCR**: スキャン画像などテキストが無いページは、[Tesseract.js](https://tesseract.projectnaptha.com/) でページ上端・下端の帯と四隅だけを OCR し、数字を読み取ります。ページ画像が外部サーバーに送信されることはありません（OCR エンジン本体は初回のみ CDN から取得されます）。
 
-**Prerequisites:**  Node.js
+検出できなかったページや重複した番号は、確認画面で仮番号として表示され、手動で修正できます。各ページには検出方法（OCR／テキスト）と OCR の確信度が表示されます。
 
+## ローカルで動かす
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+**前提:** Node.js
+
+1. 依存関係をインストール: `npm install`
+2. 開発サーバーを起動: `npm run dev`
+
+API キー等の環境変数は不要です。
+
+## 既知の制約
+
+- ページ番号はアラビア数字（`12`、`- 12 -`、`p.12`、`12ページ` など）を対象とします。ローマ数字（i, ii, iii…）のノンブルは検出できません。
+- 印字が極端に薄い・小さいページでは OCR が失敗し、仮番号になることがあります。その場合は確認画面で番号を修正してください。

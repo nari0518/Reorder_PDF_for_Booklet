@@ -4,26 +4,7 @@ import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Upload, FileText, Settings, Loader2, CheckCircle, Download, ChevronRight, ChevronLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { extractPages, generatePdf, PageData } from '@/lib/pdf-utils';
-
-async function analyzePage(base64Image: string): Promise<number> {
-  try {
-    const response = await fetch('/api/analyze-page', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ base64Image }),
-    });
-    if (!response.ok) {
-      throw new Error('API Request failed');
-    }
-    const data = await response.json();
-    return typeof data.pageNumber === 'number' ? data.pageNumber : -1;
-  } catch (e) {
-    console.error(e);
-    return -1;
-  }
-}
+import { detectPageNumbersWithOcr } from '@/lib/ocr';
 
 export default function App() {
   const [mounted, setMounted] = useState(false);
@@ -66,22 +47,28 @@ export default function App() {
         setProgress({ current, total, message: `${total}ページ中${current}ページ目を抽出中...` });
       });
 
-      // 2. Detect page numbers with Gemini
-      const totalPages = extractedPages.length;
-      const updatedPages = [...extractedPages];
-      
-      // Process in batches of 3 to avoid rate limits
-      const batchSize = 3;
-      for (let i = 0; i < totalPages; i += batchSize) {
-        const batch = updatedPages.slice(i, i + batchSize);
-        setProgress({ current: i, total: totalPages, message: `ページ番号を検出中 (${totalPages}ページ中 ${i + 1}-${Math.min(i + batchSize, totalPages)})...` });
-        
-        await Promise.all(batch.map(async (page) => {
-          const num = await analyzePage(page.thumbnailUrl);
-          page.detectedNumber = num;
-          page.confirmedNumber = num !== -1 ? num : page.originalPageIndex + 1;
-        }));
+      // 2. Detect page numbers.
+      //    テキストレイヤーから拾えたページは extractPages 内で検出済み。
+      //    残り (スキャン画像など) はブラウザ内 OCR で検出する。外部 API は使わない。
+      let updatedPages = [...extractedPages];
+      const needsOcr = updatedPages.some((p) => p.detectedNumber === -1);
+      if (needsOcr) {
+        setProgress({ current: 0, total: 100, message: 'OCRエンジンを読み込み中...（初回は数MBのダウンロードがあります）' });
+        try {
+          updatedPages = await detectPageNumbersWithOcr(updatedPages, (done, total) => {
+            setProgress({ current: done, total, message: `OCRでページ番号を検出中 (${total}ページ中 ${done}ページ完了)...` });
+          });
+        } catch (ocrError) {
+          // OCR が使えない環境でも、仮番号で確認画面に進めるようにする
+          console.error(ocrError);
+          alert('OCRエンジンの読み込みに失敗しました。ページ番号は仮番号が入るので、確認画面で手動で修正してください。');
+        }
       }
+
+      updatedPages = updatedPages.map((page, index) => ({
+        ...page,
+        confirmedNumber: page.detectedNumber !== -1 ? page.detectedNumber : index + 1,
+      }));
 
       // Auto sort by confirmed number
       updatedPages.sort((a, b) => {
@@ -159,7 +146,7 @@ export default function App() {
             >
               <div className="text-center mb-8">
                 <h2 className="text-3xl font-medium tracking-tight mb-3">PDFをアップロード</h2>
-                <p className="text-stone-500">ページを抽出し、ページ番号を検出して並び替えます。</p>
+                <p className="text-stone-500">ページを抽出し、OCRでページ番号を検出して並び替えます。処理はブラウザ内で行われ、ページ画像が外部に送信されることはありません。</p>
               </div>
               
               <div 
@@ -341,8 +328,21 @@ export default function App() {
                       </button>
                     </div>
                     <div>
-                      <label className="text-xs font-medium text-stone-500 mb-1 block">ページ番号</label>
-                      <input 
+                      <label className="text-xs font-medium text-stone-500 mb-1 block">
+                        ページ番号
+                        {page.detectionSource === 'ocr' && (
+                          <span className="ml-2 font-normal text-indigo-600">
+                            OCR検出{page.detectionConfidence !== null ? ` (確信度 ${page.detectionConfidence}%)` : ''}
+                          </span>
+                        )}
+                        {page.detectionSource === 'text-layer' && (
+                          <span className="ml-2 font-normal text-emerald-600">テキストから検出</span>
+                        )}
+                        {page.detectionSource === 'none' && (
+                          <span className="ml-2 font-normal text-amber-600">未検出（仮番号）</span>
+                        )}
+                      </label>
+                      <input
                         type="number" 
                         value={page.confirmedNumber}
                         onChange={(e) => handleNumberChange(page.id, e.target.value)}
