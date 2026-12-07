@@ -2,9 +2,10 @@
 
 import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Upload, FileText, Settings, Loader2, CheckCircle, Download, ChevronRight, ChevronLeft, RefreshCw, Trash2 } from 'lucide-react';
+import { Upload, FileText, Loader2, CheckCircle, Download, ChevronRight, ChevronLeft, RefreshCw, Trash2, ZoomIn, X } from 'lucide-react';
 import { extractPages, generatePdf, PageData } from '@/lib/pdf-utils';
 import { detectPageNumbersWithOcr } from '@/lib/ocr';
+import { compressPdfBytes, formatFileSize, COMPRESSION_PRESETS, CompressionLevel } from '@/lib/compress';
 
 export default function App() {
   const [mounted, setMounted] = useState(false);
@@ -19,21 +20,80 @@ export default function App() {
   const [splitBooklet, setSplitBooklet] = useState(false);
   const [outputFormat, setOutputFormat] = useState<'single' | 'spread' | 'booklet'>('single');
   const [binding, setBinding] = useState<'left' | 'right'>('left');
-  
+  const [compressOutput, setCompressOutput] = useState(false);
+  const [compressionLevel, setCompressionLevel] = useState<CompressionLevel>('standard');
+
   // Processing State
   const [progress, setProgress] = useState({ current: 0, total: 0, message: '' });
   const [pages, setPages] = useState<PageData[]>([]);
-  
+
   // Result State
   const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [resultInfo, setResultInfo] = useState<{
+    outputBytes: number;
+    sourceBytes: number;
+    compressionApplied: boolean;
+    compressionFellBack: boolean;
+  } | null>(null);
+
+  // Drag & Drop / Preview State
+  const [isDragging, setIsDragging] = useState(false);
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const [previewZoomed, setPreviewZoomed] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragCounterRef = useRef(0);
+
+  // 画面外にファイルを落としたときにブラウザがPDFを開いてしまうのを防ぐ
+  useEffect(() => {
+    const prevent = (e: DragEvent) => e.preventDefault();
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
+
+  const acceptFile = (selected: File | null | undefined) => {
+    if (!selected) return;
+    const isPdf = selected.type === 'application/pdf' || selected.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      alert('PDFファイルを選択してください。');
+      return;
+    }
+    setFile(selected);
+    setStep(2);
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setFile(e.target.files[0]);
-      setStep(2);
+    acceptFile(e.target.files?.[0]);
+    // 同じファイルを選び直せるようにリセット
+    e.target.value = '';
+  };
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current++;
+    if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+      setIsDragging(true);
     }
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current--;
+    if (dragCounterRef.current <= 0) {
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setIsDragging(false);
+    acceptFile(e.dataTransfer.files?.[0]);
   };
 
   const startProcessing = async () => {
@@ -105,12 +165,31 @@ export default function App() {
     if (!file) return;
     setProgress({ current: 0, total: 100, message: '最終PDFを生成中...' });
     setStep(3);
-    
+
     try {
-      const pdfBytes = await generatePdf(file, pages, outputFormat, binding);
+      let pdfBytes = await generatePdf(file, pages, outputFormat, binding);
+      let compressionApplied = false;
+      let compressionFellBack = false;
+
+      if (compressOutput) {
+        setProgress({ current: 0, total: 100, message: 'PDFを軽量化中...' });
+        const compressed = await compressPdfBytes(pdfBytes, compressionLevel, (current, total) => {
+          setProgress({ current, total, message: `PDFを軽量化中 (${total}ページ中 ${current}ページ目)...` });
+        });
+        pdfBytes = compressed.bytes;
+        compressionApplied = !compressed.fellBack;
+        compressionFellBack = compressed.fellBack;
+      }
+
       const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       setResultUrl(url);
+      setResultInfo({
+        outputBytes: pdfBytes.length,
+        sourceBytes: file.size,
+        compressionApplied,
+        compressionFellBack,
+      });
       setStep(5);
     } catch (error) {
       console.error(error);
@@ -118,6 +197,26 @@ export default function App() {
       setStep(4);
     }
   };
+
+  // 拡大プレビュー表示中のキーボード操作 (Escで閉じる / ←→で前後ページ)
+  useEffect(() => {
+    if (previewIndex === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewIndex(null);
+      if (e.key === 'ArrowRight') {
+        setPreviewZoomed(false);
+        setPreviewIndex((prev) => (prev === null ? prev : Math.min(prev + 1, pages.length - 1)));
+      }
+      if (e.key === 'ArrowLeft') {
+        setPreviewZoomed(false);
+        setPreviewIndex((prev) => (prev === null ? prev : Math.max(prev - 1, 0)));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewIndex, pages.length]);
+
+  const previewPage = previewIndex !== null ? pages[previewIndex] : undefined;
 
   if (!mounted) {
     return <div className="min-h-screen bg-stone-50 text-stone-900 font-sans" />;
@@ -149,16 +248,38 @@ export default function App() {
                 <p className="text-stone-500">ページを抽出し、OCRでページ番号を検出して並び替えます。処理はブラウザ内で行われ、ページ画像が外部に送信されることはありません。</p>
               </div>
               
-              <div 
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label="PDFファイルをアップロード"
                 onClick={() => fileInputRef.current?.click()}
-                className="border-2 border-dashed border-stone-300 rounded-2xl p-12 flex flex-col items-center justify-center gap-4 bg-white hover:bg-stone-50 hover:border-indigo-400 transition-colors cursor-pointer group"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragEnter={handleDragEnter}
+                onDragLeave={handleDragLeave}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                }}
+                onDrop={handleDrop}
+                className={`border-2 border-dashed rounded-2xl p-12 flex flex-col items-center justify-center gap-4 transition-colors cursor-pointer group outline-none focus:ring-2 focus:ring-indigo-500 ${
+                  isDragging
+                    ? 'border-indigo-500 bg-indigo-50'
+                    : 'border-stone-300 bg-white hover:bg-stone-50 hover:border-indigo-400'
+                }`}
               >
-                <div className="w-16 h-16 rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 group-hover:scale-110 transition-transform">
+                <div className={`w-16 h-16 rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 transition-transform ${isDragging ? 'scale-125' : 'group-hover:scale-110'}`}>
                   <Upload size={28} />
                 </div>
                 <div className="text-center">
-                  <p className="font-medium text-stone-900">クリックしてアップロード、またはドラッグ＆ドロップ</p>
-                  <p className="text-sm text-stone-500 mt-1">PDFファイルのみ</p>
+                  <p className="font-medium text-stone-900">
+                    {isDragging ? '離してアップロード' : 'クリックしてアップロード、またはドラッグ＆ドロップ'}
+                  </p>
+                  <p className="text-sm text-stone-500 mt-1">PDFファイルのみ（ドロップで読み込みます）</p>
                 </div>
                 <input 
                   type="file" 
@@ -232,7 +353,7 @@ export default function App() {
                       {outputFormat !== 'single' && (
                         <div>
                           <label className="block text-sm font-medium text-stone-700 mb-1">綴じ方向</label>
-                          <select 
+                          <select
                             value={binding}
                             onChange={(e) => setBinding(e.target.value as any)}
                             className="w-full rounded-lg border-stone-300 border p-2.5 focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
@@ -242,6 +363,40 @@ export default function App() {
                           </select>
                         </div>
                       )}
+
+                      <div className="pt-2">
+                        <label className="flex items-start gap-3 p-4 rounded-xl border border-stone-200 hover:bg-stone-50 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={compressOutput}
+                            onChange={(e) => setCompressOutput(e.target.checked)}
+                            className="mt-1 w-4 h-4 text-indigo-600 rounded border-stone-300 focus:ring-indigo-600"
+                          />
+                          <div>
+                            <p className="font-medium">PDFを軽量化して出力</p>
+                            <p className="text-sm text-stone-500 mt-1">各ページを画像化して再圧縮します。スキャンしたPDFのファイルサイズを大幅に小さくできます。</p>
+                          </div>
+                        </label>
+
+                        {compressOutput && (
+                          <div className="mt-4 space-y-2">
+                            <label className="block text-sm font-medium text-stone-700 mb-1">軽量化レベル</label>
+                            <select
+                              value={compressionLevel}
+                              onChange={(e) => setCompressionLevel(e.target.value as CompressionLevel)}
+                              className="w-full rounded-lg border-stone-300 border p-2.5 focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
+                            >
+                              {(Object.entries(COMPRESSION_PRESETS) as [CompressionLevel, (typeof COMPRESSION_PRESETS)[CompressionLevel]][]).map(([key, preset]) => (
+                                <option key={key} value={key}>{preset.label}</option>
+                              ))}
+                            </select>
+                            <p className="text-sm text-stone-500">{COMPRESSION_PRESETS[compressionLevel].description}</p>
+                            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                              注意：軽量化するとテキストやベクターは画像になり、文字のコピー・検索はできなくなります。テキスト中心のPDFでは逆に大きくなることがあります（その場合は通常の出力を自動で採用します）。
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </section>
                 </div>
@@ -288,7 +443,7 @@ export default function App() {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-4 rounded-xl border border-stone-200 shadow-sm sticky top-20 z-10">
                 <div>
                   <h2 className="text-lg font-semibold">ページ順序の確認</h2>
-                  <p className="text-sm text-stone-500">検出されたページ番号を確認してください。必要に応じて編集・削除できます。</p>
+                  <p className="text-sm text-stone-500">検出されたページ番号を確認してください。サムネイルをタップすると拡大表示できます。必要に応じて編集・削除もできます。</p>
                 </div>
                 <div className="flex items-center gap-3">
                   <button 
@@ -310,18 +465,29 @@ export default function App() {
                 {pages.map((page, index) => (
                   <div key={page.id} className="bg-white p-3 rounded-xl border border-stone-200 shadow-sm flex flex-col gap-3 group">
                     <div className="relative aspect-[1/1.4] bg-stone-100 rounded-lg overflow-hidden border border-stone-100">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img 
-                        src={page.thumbnailUrl} 
-                        alt={`Page ${page.confirmedNumber}`} 
-                        className="w-full h-full object-contain"
-                      />
-                      <div className="absolute top-2 left-2 bg-black/60 text-white text-[10px] font-mono px-1.5 py-0.5 rounded backdrop-blur-sm">
+                      <button
+                        type="button"
+                        onClick={() => { setPreviewIndex(index); setPreviewZoomed(false); }}
+                        className="absolute inset-0 w-full h-full cursor-zoom-in"
+                        aria-label={`ページ ${page.confirmedNumber} を拡大表示`}
+                        title="クリックで拡大表示"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={page.thumbnailUrl}
+                          alt={`Page ${page.confirmedNumber}`}
+                          className="w-full h-full object-contain"
+                        />
+                        <span className="group/zoom absolute inset-0 flex items-center justify-center bg-black/0 hover:bg-black/25 focus:bg-black/25 transition-colors">
+                          <ZoomIn className="text-white opacity-0 group-hover/zoom:opacity-100" size={28} />
+                        </span>
+                      </button>
+                      <div className="absolute top-2 left-2 bg-black/60 text-white text-[10px] font-mono px-1.5 py-0.5 rounded backdrop-blur-sm pointer-events-none">
                         元: {page.originalPageIndex + 1}{page.part !== 'full' ? ` (${page.part})` : ''}
                       </div>
                       <button
                         onClick={() => handleDeletePage(page.id)}
-                        className="absolute top-2 right-2 bg-red-500/80 hover:bg-red-600 text-white p-1.5 rounded backdrop-blur-sm opacity-0 group-hover:opacity-100 transition-opacity"
+                        className="absolute top-2 right-2 z-10 bg-red-500/80 hover:bg-red-600 text-white p-1.5 rounded backdrop-blur-sm opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
                         title="ページを削除"
                       >
                         <Trash2 size={14} />
@@ -370,7 +536,22 @@ export default function App() {
                 <CheckCircle size={32} />
               </div>
               <h2 className="text-2xl font-semibold mb-2">PDF生成完了！</h2>
-              <p className="text-stone-500 mb-8">並び替えられたPDFのダウンロード準備ができました。</p>
+              <p className="text-stone-500 mb-4">並び替えられたPDFのダウンロード準備ができました。</p>
+
+              {resultInfo && (
+                <div className="text-left text-sm bg-stone-50 border border-stone-200 rounded-xl p-4 mb-8 space-y-1">
+                  <p className="flex justify-between"><span className="text-stone-500">出力サイズ</span><span className="font-mono font-medium">{formatFileSize(resultInfo.outputBytes)}</span></p>
+                  <p className="flex justify-between"><span className="text-stone-500">元のファイル</span><span className="font-mono">{formatFileSize(resultInfo.sourceBytes)}</span></p>
+                  {resultInfo.compressionApplied && (
+                    <p className="text-emerald-700 font-medium pt-1">
+                      軽量化しました（元ファイルから約{Math.max(0, Math.round((1 - resultInfo.outputBytes / resultInfo.sourceBytes) * 100))}%削減 ※面付け・並び替え後の比較）
+                    </p>
+                  )}
+                  {resultInfo.compressionFellBack && (
+                    <p className="text-amber-700 pt-1">軽量化を試みましたが、画像化すると逆に大きくなるため、通常の出力を採用しました。</p>
+                  )}
+                </div>
+              )}
               
               <div className="flex flex-col gap-3">
                 <a 
@@ -392,12 +573,108 @@ export default function App() {
                     setFile(null);
                     setPages([]);
                     setResultUrl(null);
+                    setResultInfo(null);
+                    setPreviewIndex(null);
                   }}
                   className="text-stone-500 hover:text-stone-900 font-medium py-2"
                 >
                   最初からやり直す
                 </button>
               </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* ページ拡大プレビュー */}
+        <AnimatePresence>
+          {previewPage && previewIndex !== null && (
+            <motion.div
+              key="page-preview"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+              onClick={() => setPreviewIndex(null)}
+              role="dialog"
+              aria-modal="true"
+              aria-label="ページ拡大プレビュー"
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.96, y: 12 }}
+                className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start justify-between gap-4 p-4 border-b border-stone-200">
+                  <div>
+                    <h3 className="font-semibold">ページ {previewPage.confirmedNumber}</h3>
+                    <p className="text-sm text-stone-500">
+                      元のPDF: {previewPage.originalPageIndex + 1}ページ目{previewPage.part !== 'full' ? ` (${previewPage.part === 'left' ? '左' : '右'}半分)` : ''} ／ {previewIndex + 1} / {pages.length}ページ
+                      {previewPage.detectionSource === 'ocr' && (
+                        <span className="text-indigo-600"> ／ OCR検出{previewPage.detectionConfidence !== null ? ` (確信度 ${previewPage.detectionConfidence}%)` : ''}</span>
+                      )}
+                      {previewPage.detectionSource === 'text-layer' && <span className="text-emerald-600"> ／ テキストから検出</span>}
+                      {previewPage.detectionSource === 'none' && <span className="text-amber-600"> ／ 未検出（仮番号）</span>}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIndex(null)}
+                    className="p-2 rounded-full hover:bg-stone-100 text-stone-500 hover:text-stone-900 transition-colors"
+                    aria-label="拡大表示を閉じる"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-auto bg-stone-100 flex items-start justify-center p-4">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={previewPage.thumbnailUrl}
+                    alt={`ページ ${previewPage.confirmedNumber} の拡大画像`}
+                    onClick={() => setPreviewZoomed((v) => !v)}
+                    className={
+                      previewZoomed
+                        ? 'max-w-none w-auto h-auto cursor-zoom-out bg-white shadow'
+                        : 'max-w-full max-h-[62vh] object-contain cursor-zoom-in bg-white shadow'
+                    }
+                    title={previewZoomed ? 'クリックで全体表示に戻す' : 'クリックで原寸大表示'}
+                  />
+                </div>
+
+                <div className="p-4 border-t border-stone-200 space-y-3">
+                  <p className="text-xs text-stone-500 text-center">画像をタップすると原寸大／全体表示を切り替えます。Escキーで閉じ、←→キーでページ移動できます。</p>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={previewIndex === 0}
+                      onClick={() => { setPreviewIndex(previewIndex - 1); setPreviewZoomed(false); }}
+                      className="px-4 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 text-stone-700 rounded-lg text-sm font-medium flex items-center gap-1 transition-colors"
+                    >
+                      <ChevronLeft size={16} /> 前へ
+                    </button>
+                    <div className="flex-1 flex items-center justify-center gap-2">
+                      <label htmlFor="preview-page-number" className="text-sm text-stone-500 whitespace-nowrap">ページ番号</label>
+                      <input
+                        id="preview-page-number"
+                        type="number"
+                        value={previewPage.confirmedNumber}
+                        onChange={(e) => handleNumberChange(previewPage.id, e.target.value)}
+                        className="w-28 text-center font-mono text-lg py-1.5 rounded border border-stone-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={previewIndex === pages.length - 1}
+                      onClick={() => { setPreviewIndex(previewIndex + 1); setPreviewZoomed(false); }}
+                      className="px-4 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 text-stone-700 rounded-lg text-sm font-medium flex items-center gap-1 transition-colors"
+                    >
+                      次へ <ChevronRight size={16} />
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
             </motion.div>
           )}
         </AnimatePresence>
