@@ -34,6 +34,7 @@ export default function App() {
     sourceBytes: number;
     compressionApplied: boolean;
     compressionFellBack: boolean;
+    imagesRecompressed: number;
   } | null>(null);
 
   // Drag & Drop / Preview State
@@ -170,15 +171,17 @@ export default function App() {
       let pdfBytes = await generatePdf(file, pages, outputFormat, binding);
       let compressionApplied = false;
       let compressionFellBack = false;
+      let imagesRecompressed = 0;
 
       if (compressOutput) {
         setProgress({ current: 0, total: 100, message: 'PDFを軽量化中...' });
         const compressed = await compressPdfBytes(pdfBytes, compressionLevel, (current, total) => {
-          setProgress({ current, total, message: `PDFを軽量化中 (${total}ページ中 ${current}ページ目)...` });
+          setProgress({ current, total, message: total > 0 ? `PDFを軽量化中 (画像 ${total}件中 ${current}件を再圧縮)...` : 'PDFを軽量化中...' });
         });
         pdfBytes = compressed.bytes;
         compressionApplied = !compressed.fellBack;
         compressionFellBack = compressed.fellBack;
+        imagesRecompressed = compressed.imagesRecompressed;
       }
 
       const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
@@ -189,6 +192,7 @@ export default function App() {
         sourceBytes: file.size,
         compressionApplied,
         compressionFellBack,
+        imagesRecompressed,
       });
       setStep(5);
     } catch (error) {
@@ -374,7 +378,7 @@ export default function App() {
                           />
                           <div>
                             <p className="font-medium">PDFを軽量化して出力</p>
-                            <p className="text-sm text-stone-500 mt-1">各ページを画像化して再圧縮します。スキャンしたPDFのファイルサイズを大幅に小さくできます。</p>
+                            <p className="text-sm text-stone-500 mt-1">埋め込まれた画像だけを再圧縮します。テキストや線画はそのまま保持されるので、劣化を抑えられます。</p>
                           </div>
                         </label>
 
@@ -391,8 +395,8 @@ export default function App() {
                               ))}
                             </select>
                             <p className="text-sm text-stone-500">{COMPRESSION_PRESETS[compressionLevel].description}</p>
-                            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
-                              注意：軽量化するとテキストやベクターは画像になり、文字のコピー・検索はできなくなります。テキスト中心のPDFでは逆に大きくなることがあります（その場合は通常の出力を自動で採用します）。
+                            <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-lg p-3">
+                              テキスト・ベクターは保持され、既に適正なサイズの画像は再圧縮しません（劣化防止）。透明マスク付き画像など一部の画像は対象外です。圧縮効果がない場合は通常の出力を自動で採用します。
                             </p>
                           </div>
                         )}
@@ -544,11 +548,11 @@ export default function App() {
                   <p className="flex justify-between"><span className="text-stone-500">元のファイル</span><span className="font-mono">{formatFileSize(resultInfo.sourceBytes)}</span></p>
                   {resultInfo.compressionApplied && (
                     <p className="text-emerald-700 font-medium pt-1">
-                      軽量化しました（元ファイルから約{Math.max(0, Math.round((1 - resultInfo.outputBytes / resultInfo.sourceBytes) * 100))}%削減 ※面付け・並び替え後の比較）
+                      画像{resultInfo.imagesRecompressed}件を再圧縮して軽量化しました（元ファイルから約{Math.max(0, Math.round((1 - resultInfo.outputBytes / resultInfo.sourceBytes) * 100))}%削減 ※面付け・並び替え後の比較）。テキストは保持されています。
                     </p>
                   )}
                   {resultInfo.compressionFellBack && (
-                    <p className="text-amber-700 pt-1">軽量化を試みましたが、画像化すると逆に大きくなるため、通常の出力を採用しました。</p>
+                    <p className="text-amber-700 pt-1">軽量化できる大きな画像が見つからなかった（または効果がなかった）ため、通常の出力を採用しました。</p>
                   )}
                 </div>
               )}
