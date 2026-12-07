@@ -35,6 +35,7 @@ export default function App() {
     compressionApplied: boolean;
     compressionFellBack: boolean;
     imagesRecompressed: number;
+    duplicatesRemoved: number;
   } | null>(null);
 
   // Drag & Drop / Preview State
@@ -172,6 +173,7 @@ export default function App() {
       let compressionApplied = false;
       let compressionFellBack = false;
       let imagesRecompressed = 0;
+      let duplicatesRemoved = 0;
 
       if (compressOutput) {
         setProgress({ current: 0, total: 100, message: 'PDFを軽量化中...' });
@@ -182,6 +184,7 @@ export default function App() {
         compressionApplied = !compressed.fellBack;
         compressionFellBack = compressed.fellBack;
         imagesRecompressed = compressed.imagesRecompressed;
+        duplicatesRemoved = compressed.duplicatesRemoved;
       }
 
       const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
@@ -193,6 +196,7 @@ export default function App() {
         compressionApplied,
         compressionFellBack,
         imagesRecompressed,
+        duplicatesRemoved,
       });
       setStep(5);
     } catch (error) {
@@ -378,7 +382,7 @@ export default function App() {
                           />
                           <div>
                             <p className="font-medium">PDFを軽量化して出力</p>
-                            <p className="text-sm text-stone-500 mt-1">埋め込まれた画像だけを再圧縮します。テキストや線画はそのまま保持されるので、劣化を抑えられます。</p>
+                            <p className="text-sm text-stone-500 mt-1">iLovePDFなどの圧縮ツールと同様に、画像の実効解像度を判定して大きすぎる画像だけを再圧縮します。テキストや線画は保持されるので劣化を抑えられます（処理はブラウザ内で行い、外部送信はしません）。</p>
                           </div>
                         </label>
 
@@ -396,7 +400,7 @@ export default function App() {
                             </select>
                             <p className="text-sm text-stone-500">{COMPRESSION_PRESETS[compressionLevel].description}</p>
                             <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-lg p-3">
-                              テキスト・ベクターは保持され、既に適正なサイズの画像は再圧縮しません（劣化防止）。透明マスク付き画像など一部の画像は対象外です。圧縮効果がない場合は通常の出力を自動で採用します。
+                              テキスト・ベクターは保持され、既に適正なサイズの画像は再圧縮しません（劣化防止）。重複画像の統合や、未圧縮ストリームの圧縮・不要なメタデータ除去といった劣化なしの最適化も併せて行います。透明マスク付き画像など一部の画像は再圧縮の対象外です。圧縮効果がない場合は通常の出力を自動で採用します。
                             </p>
                           </div>
                         )}
@@ -546,9 +550,14 @@ export default function App() {
                 <div className="text-left text-sm bg-stone-50 border border-stone-200 rounded-xl p-4 mb-8 space-y-1">
                   <p className="flex justify-between"><span className="text-stone-500">出力サイズ</span><span className="font-mono font-medium">{formatFileSize(resultInfo.outputBytes)}</span></p>
                   <p className="flex justify-between"><span className="text-stone-500">元のファイル</span><span className="font-mono">{formatFileSize(resultInfo.sourceBytes)}</span></p>
-                  {resultInfo.compressionApplied && (
+                  {resultInfo.compressionApplied && resultInfo.imagesRecompressed > 0 && (
                     <p className="text-emerald-700 font-medium pt-1">
-                      画像{resultInfo.imagesRecompressed}件を再圧縮して軽量化しました（元ファイルから約{Math.max(0, Math.round((1 - resultInfo.outputBytes / resultInfo.sourceBytes) * 100))}%削減 ※面付け・並び替え後の比較）。テキストは保持されています。
+                      画像{resultInfo.imagesRecompressed}件を実効解像度に合わせて再圧縮{resultInfo.duplicatesRemoved > 0 ? `し、重複画像${resultInfo.duplicatesRemoved}件を統合` : ''}して軽量化しました（元ファイルから約{Math.max(0, Math.round((1 - resultInfo.outputBytes / resultInfo.sourceBytes) * 100))}%削減 ※面付け・並び替え後の比較）。テキストは保持されています。
+                    </p>
+                  )}
+                  {resultInfo.compressionApplied && resultInfo.imagesRecompressed === 0 && (
+                    <p className="text-emerald-700 font-medium pt-1">
+                      {resultInfo.duplicatesRemoved > 0 ? `重複画像${resultInfo.duplicatesRemoved}件の統合など、` : ''}劣化なしの最適化で軽量化しました（元ファイルから約{Math.max(0, Math.round((1 - resultInfo.outputBytes / resultInfo.sourceBytes) * 100))}%削減 ※面付け・並び替え後の比較）。
                     </p>
                   )}
                   {resultInfo.compressionFellBack && (

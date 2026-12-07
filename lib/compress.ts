@@ -41,19 +41,19 @@ export const COMPRESSION_PRESETS: Record<CompressionLevel, CompressionPreset> = 
   light: {
     maxDpi: 300,
     jpegQuality: 0.92,
-    label: '画質優先 (最大300dpi相当・高品質JPEG)',
-    description: '劣化を最小限に抑えます。テキストはそのまま、大きすぎる画像だけを再圧縮します。',
+    label: '低圧縮 (高画質・最大300dpi相当)',
+    description: '劣化を最小限に抑えます。テキストはそのまま、大きすぎる画像だけを高品質に再圧縮します。',
   },
   standard: {
     maxDpi: 220,
     jpegQuality: 0.85,
-    label: '標準 (最大220dpi相当)',
-    description: '画質とサイズのバランス。テキストはそのまま保持されます。',
+    label: '推奨圧縮 (最大220dpi相当)',
+    description: '画質とサイズのバランス。迷ったらこれ。テキストはそのまま保持されます。',
   },
   strong: {
     maxDpi: 150,
     jpegQuality: 0.72,
-    label: '高圧縮 (最大150dpi相当)',
+    label: '最大圧縮 (最大150dpi相当)',
     description: 'サイズ優先。画像は粗くなりますが、テキストや線画は劣化しません。',
   },
 };
@@ -93,7 +93,8 @@ export interface EmbeddedImageInfo {
 /** 画像を再圧縮すべきか判定し、目標サイズを返す。対象外なら null */
 export function planImageCompression(
   info: EmbeddedImageInfo,
-  maxPixelDimension: number,
+  maxTargetWidth: number,
+  maxTargetHeight: number,
 ): { targetWidth: number; targetHeight: number } | null {
   if (info.width < 8 || info.height < 8) return null;
   if (info.bitsPerComponent !== 8) return null;
@@ -101,9 +102,9 @@ export function planImageCompression(
   if (info.hasSMask || info.isSMaskTarget || info.isImageMask || info.hasDecode) return null;
   if (info.filter !== 'DCTDecode' && info.filter !== 'FlateDecode' && info.filter !== '') return null;
   if (info.encodedBytes < MIN_IMAGE_BYTES) return null;
-  if (maxPixelDimension <= 0) return null;
+  if (maxTargetWidth <= 0 || maxTargetHeight <= 0) return null;
 
-  const scale = Math.min(1, maxPixelDimension / Math.max(info.width, info.height));
+  const scale = Math.min(1, maxTargetWidth / info.width, maxTargetHeight / info.height);
   const targetWidth = Math.max(1, Math.round(info.width * scale));
   const targetHeight = Math.max(1, Math.round(info.height * scale));
 
@@ -193,6 +194,368 @@ export function removePdfPredictor(data: Uint8Array, opts: PredictorOptions): Ui
     }
   }
   return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* 実効解像度の解析 (商用オプティマイザと同方式)                        */
+/* ページ上の実際の表示サイズ [pt] から、その画像に必要なピクセル数を   */
+/* 求める。ページいっぱいの画像と小さく配置された画像を区別できる。     */
+/* ------------------------------------------------------------------ */
+
+type Matrix = [number, number, number, number, number, number];
+const IDENTITY_MATRIX: Matrix = [1, 0, 0, 1, 0, 0];
+
+/** m を先に、ctm を後に適用する行ベクトル規約の行列合成 */
+function concatMatrix(m: Matrix, ctm: Matrix): Matrix {
+  const [a1, b1, c1, d1, e1, f1] = m;
+  const [a2, b2, c2, d2, e2, f2] = ctm;
+  return [
+    a1 * a2 + b1 * c2,
+    a1 * b2 + b1 * d2,
+    c1 * a2 + d1 * c2,
+    c1 * b2 + d1 * d2,
+    e1 * a2 + f1 * c2 + e2,
+    e1 * b2 + f1 * d2 + f2,
+  ];
+}
+
+type ContentToken =
+  | { kind: 'number'; value: number }
+  | { kind: 'name'; value: string }
+  | { kind: 'op'; value: string }
+  | { kind: 'other' };
+
+function isPdfDelimiter(byte: number): boolean {
+  return (
+    byte === 0 || byte === 9 || byte === 10 || byte === 12 || byte === 13 || byte === 32 ||
+    byte === 0x28 || byte === 0x29 || byte === 0x3c || byte === 0x3e ||
+    byte === 0x5b || byte === 0x5d || byte === 0x7b || byte === 0x7d || byte === 0x2f || byte === 0x25
+  );
+}
+
+/** コンテンツストリームをトークン列に分解する (インライン画像のデータ部は読み飛ばす) */
+function tokenizeContent(bytes: Uint8Array): ContentToken[] {
+  const tokens: ContentToken[] = [];
+  let i = 0;
+  const readRegular = (): string => {
+    let text = '';
+    while (i < bytes.length && !isPdfDelimiter(bytes[i])) {
+      text += String.fromCharCode(bytes[i]);
+      i++;
+    }
+    return text;
+  };
+
+  while (i < bytes.length) {
+    const byte = bytes[i];
+    // 空白とコメント
+    if (byte === 0 || byte === 9 || byte === 10 || byte === 12 || byte === 13 || byte === 32) { i++; continue; }
+    if (byte === 0x25) { // %
+      while (i < bytes.length && bytes[i] !== 10 && bytes[i] !== 13) i++;
+      continue;
+    }
+    if (byte === 0x28) { // ( ... ) 文字列: バランスを見て読み飛ばす
+      let depth = 0;
+      while (i < bytes.length) {
+        const c = bytes[i];
+        if (c === 0x5c) { i += 2; continue; }
+        if (c === 0x28) depth++;
+        if (c === 0x29) { depth--; if (depth === 0) { i++; break; } }
+        i++;
+      }
+      tokens.push({ kind: 'other' });
+      continue;
+    }
+    if (byte === 0x3c) { // < > または <<
+      if (bytes[i + 1] === 0x3c) { i += 2; tokens.push({ kind: 'other' }); continue; }
+      while (i < bytes.length && bytes[i] !== 0x3e) i++;
+      i++;
+      tokens.push({ kind: 'other' });
+      continue;
+    }
+    if (byte === 0x3e || byte === 0x5b || byte === 0x5d || byte === 0x7b || byte === 0x7d) {
+      i++;
+      tokens.push({ kind: 'other' });
+      continue;
+    }
+    if (byte === 0x2f) { // /Name
+      i++;
+      tokens.push({ kind: 'name', value: readRegular() });
+      continue;
+    }
+    const regular = readRegular();
+    if (!regular) { i++; continue; }
+    if (regular === 'BI') {
+      // インライン画像: ID の後ろのバイナリを EI まで読み飛ばす
+      tokens.push({ kind: 'op', value: 'BI' });
+      // ID トークンまで進める
+      while (i < bytes.length) {
+        const saved = i;
+        while (i < bytes.length && !isPdfDelimiter(bytes[i])) i++;
+        if (bytes.slice(saved, i).length === 2 && bytes[saved] === 0x49 && bytes[i - 1] === 0x44) break;
+        if (i < bytes.length && isPdfDelimiter(bytes[i]) && bytes[i] !== 0x2f) i++;
+        if (i >= bytes.length) break;
+        // 名前トークン等の区切りを読み飛ばす
+        if (bytes[saved] === 0x2f) { while (i < bytes.length && !isPdfDelimiter(bytes[i])) i++; }
+      }
+      if (i < bytes.length) i++; // ID 直後の空白1つ
+      // EI (前後に区切り) を探す
+      while (i + 2 < bytes.length) {
+        if (isPdfDelimiter(bytes[i]) && bytes[i + 1] === 0x45 && bytes[i + 2] === 0x49 &&
+            (i + 3 >= bytes.length || isPdfDelimiter(bytes[i + 3]))) {
+          i += 3;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(regular)) {
+      tokens.push({ kind: 'number', value: parseFloat(regular) });
+    } else {
+      tokens.push({ kind: 'op', value: regular });
+    }
+  }
+  return tokens;
+}
+
+function decodeStreamBytes(stream: PDFRawStream): Uint8Array | null {
+  try {
+    return decodePDFRawStream(stream).decode();
+  } catch {
+    return null;
+  }
+}
+
+function readMatrix(obj: unknown): Matrix | null {
+  if (!(obj instanceof PDFArray)) return null;
+  const values: number[] = [];
+  for (const item of obj.asArray()) {
+    if (!(item instanceof PDFNumber)) return null;
+    values.push(item.asNumber());
+  }
+  return values.length === 6 ? (values as Matrix) : null;
+}
+
+export interface ImagePlacementCap {
+  maxTargetWidth: number;
+  maxTargetHeight: number;
+}
+
+/**
+ * 各埋め込み画像がページ上で表示されるサイズから、必要ピクセル数の上限を求める。
+ * キーは画像オブジェクトの参照文字列。配置が見つからない画像は含まれない。
+ * ページ本体だけでなく、埋め込みページ (Form XObject) の中も再帰的に辿る。
+ */
+export function analyzeImagePlacements(pdfDoc: PDFDocument, maxDpi: number): Map<string, ImagePlacementCap> {
+  const context = pdfDoc.context;
+  const needed = new Map<string, ImagePlacementCap>();
+
+  const record = (refKey: string, imgW: number, imgH: number, ctm: Matrix) => {
+    const dispW = Math.hypot(ctm[0], ctm[1]);
+    const dispH = Math.hypot(ctm[2], ctm[3]);
+    if (dispW <= 0 || dispH <= 0 || imgW <= 0 || imgH <= 0) return;
+    const tw = Math.ceil((dispW / 72) * maxDpi);
+    const th = Math.ceil((dispH / 72) * maxDpi);
+    const current = needed.get(refKey);
+    needed.set(refKey, {
+      maxTargetWidth: Math.max(current?.maxTargetWidth ?? 0, tw),
+      maxTargetHeight: Math.max(current?.maxTargetHeight ?? 0, th),
+    });
+  };
+
+  const walkContent = (bytes: Uint8Array, resources: PDFDict | undefined, ctm: Matrix, stack: Set<string>) => {
+    let current = ctm;
+    const gstack: Matrix[] = [];
+    let operands: ContentToken[] = [];
+
+    for (const token of tokenizeContent(bytes)) {
+      if (token.kind !== 'op') {
+        operands.push(token);
+        continue;
+      }
+      const op = token.value;
+      if (op === 'q') {
+        gstack.push([...current] as Matrix);
+      } else if (op === 'Q') {
+        current = gstack.pop() ?? current;
+      } else if (op === 'cm') {
+        const nums: number[] = [];
+        for (const t of operands) if (t.kind === 'number') nums.push(t.value);
+        if (nums.length >= 6) {
+          current = concatMatrix(nums.slice(-6) as Matrix, current);
+        }
+      } else if (op === 'Do' && resources) {
+        let imageName: string | null = null;
+        for (let k = operands.length - 1; k >= 0; k--) {
+          if (operands[k].kind === 'name') { imageName = (operands[k] as { value: string }).value; break; }
+        }
+        if (imageName) {
+          try {
+            const xDict = resources.lookupMaybe(PDFName.of('XObject'), PDFDict);
+            const rawEntry = xDict?.get(PDFName.of(imageName));
+            const target = rawEntry ? context.lookup(rawEntry as never) : undefined;
+            if (target instanceof PDFRawStream && rawEntry instanceof PDFRef) {
+              const subtype = nameOf(target.dict.lookupMaybe(PDFName.of('Subtype'), PDFName));
+              if (subtype === 'Image') {
+                const w = target.dict.lookupMaybe(PDFName.of('Width'), PDFNumber)?.asNumber() ?? 0;
+                const h = target.dict.lookupMaybe(PDFName.of('Height'), PDFNumber)?.asNumber() ?? 0;
+                record(rawEntry.toString(), w, h, current);
+              } else if (subtype === 'Form' && !stack.has(rawEntry.toString())) {
+                const formMatrix = readMatrix(target.dict.lookup(PDFName.of('Matrix'))) ?? IDENTITY_MATRIX;
+                const formResources = target.dict.lookupMaybe(PDFName.of('Resources'), PDFDict) ?? resources;
+                const formBytes = decodeStreamBytes(target);
+                if (formBytes) {
+                  const nextStack = new Set(stack);
+                  nextStack.add(rawEntry.toString());
+                  walkContent(formBytes, formResources, concatMatrix(formMatrix, current), nextStack);
+                }
+              }
+            }
+          } catch {
+            // 解析に失敗した画像はフォールバック (ページサイズ基準) に任せる
+          }
+        }
+      }
+      operands = [];
+    }
+  };
+
+  for (const page of pdfDoc.getPages()) {
+    try {
+      const resources = page.node.Resources();
+      const contents = page.node.Contents();
+      if (!contents) continue;
+      const streams: PDFRawStream[] = [];
+      if (contents instanceof PDFArray) {
+        for (const entry of contents.asArray()) {
+          const resolved = context.lookup(entry as never);
+          if (resolved instanceof PDFRawStream) streams.push(resolved);
+        }
+      } else if (contents instanceof PDFRawStream) {
+        streams.push(contents);
+      }
+      for (const stream of streams) {
+        const bytes = decodeStreamBytes(stream);
+        if (bytes) walkContent(bytes, resources, IDENTITY_MATRIX, new Set());
+      }
+    } catch {
+      // ページ単位の失敗は無視する
+    }
+  }
+
+  return needed;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * 全く同じ画像が複数オブジェクトとして埋め込まれている場合に1つへ統合する (完全無劣化)。
+ * 戻り値は統合して削除できた画像の数。
+ */
+export function deduplicateIdenticalImages(pdfDoc: PDFDocument): number {
+  const context = pdfDoc.context;
+  const groups = new Map<string, { ref: PDFRef; stream: PDFRawStream }[]>();
+
+  for (const entry of collectImageInfo(pdfDoc)) {
+    const { info } = entry;
+    const key = [
+      info.width, info.height, info.components, info.bitsPerComponent,
+      info.filter, info.encodedBytes, info.hasSMask, info.isImageMask, info.hasDecode,
+    ].join('|');
+    const group = groups.get(key) ?? [];
+    group.push({ ref: entry.ref, stream: entry.stream });
+    groups.set(key, group);
+  }
+
+  const duplicateToCanonical = new Map<string, PDFRef>();
+  const duplicateRefs: PDFRef[] = [];
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const canonical = group[0];
+    const canonicalBytes = canonical.stream.getContents();
+    for (const candidate of group.slice(1)) {
+      if (bytesEqual(candidate.stream.getContents(), canonicalBytes)) {
+        duplicateToCanonical.set(candidate.ref.toString(), canonical.ref);
+        duplicateRefs.push(candidate.ref);
+      }
+    }
+  }
+  if (duplicateRefs.length === 0) return 0;
+
+  // 全オブジェクトグラフを辿り、重複への参照を正規の方へ付け替える
+  const visited = new Set<object>();
+  const walk = (obj: unknown): void => {
+    if (!obj || typeof obj !== 'object' || visited.has(obj as object)) return;
+    visited.add(obj as object);
+    if (obj instanceof PDFDict) {
+      for (const [key, value] of obj.entries()) {
+        if (value instanceof PDFRef && duplicateToCanonical.has(value.toString())) {
+          obj.set(key, duplicateToCanonical.get(value.toString())!);
+        } else {
+          walk(value);
+        }
+      }
+    } else if (obj instanceof PDFArray) {
+      for (let idx = 0; idx < obj.size(); idx++) {
+        const value = obj.get(idx);
+        if (value instanceof PDFRef && duplicateToCanonical.has(value.toString())) {
+          obj.set(idx, duplicateToCanonical.get(value.toString())!);
+        } else {
+          walk(value);
+        }
+      }
+    }
+  };
+  for (const [, obj] of context.enumerateIndirectObjects()) walk(obj);
+
+  let removed = 0;
+  for (const ref of duplicateRefs) {
+    if (context.delete(ref)) removed++;
+  }
+  return removed;
+}
+
+/** フィルタなしで保存されている非画像ストリームを Flate 圧縮する (無劣化) */
+function compressUncompressedStreams(pdfDoc: PDFDocument): number {
+  const context = pdfDoc.context;
+  let count = 0;
+  for (const [ref, obj] of context.enumerateIndirectObjects()) {
+    if (!(obj instanceof PDFRawStream)) continue;
+    const dict = obj.dict;
+    if (dict.lookup(PDFName.of('Filter')) !== undefined) continue;
+    const subtype = nameOf(dict.lookupMaybe(PDFName.of('Subtype'), PDFName));
+    if (subtype === 'Image' || subtype === 'ObjStm' || subtype === 'XRef') continue;
+    const literal: Record<string, unknown> = {};
+    for (const [key, value] of dict.entries()) {
+      const name = key.asString().replace(/^\//, '');
+      if (name === 'Length') continue;
+      literal[name] = value;
+    }
+    try {
+      context.assign(ref, context.flateStream(obj.getContents(), literal as Record<string, never>));
+      count++;
+    } catch {
+      // 失敗したストリームは元のまま
+    }
+  }
+  return count;
+}
+
+/** メタデータやページサムネイルなど、表示に不要な情報を取り除く (無劣化) */
+function stripMetadata(pdfDoc: PDFDocument): void {
+  try {
+    pdfDoc.catalog.delete(PDFName.of('Metadata'));
+  } catch { /* ignore */ }
+  for (const page of pdfDoc.getPages()) {
+    try {
+      (page.node as unknown as PDFDict).delete(PDFName.of('Thumb'));
+    } catch { /* ignore */ }
+  }
 }
 
 export interface ReencodeRequest {
@@ -416,6 +779,8 @@ export interface CompressPdfResult {
   imagesFound: number;
   /** 実際に再圧縮した画像の数 */
   imagesRecompressed: number;
+  /** 統合できた重複画像の数 (無劣化) */
+  duplicatesRemoved: number;
   /** 圧縮効果がなかったため通常版を採用した場合 true */
   fellBack: boolean;
 }
@@ -433,17 +798,31 @@ export async function compressPdfBytes(
   const preset = COMPRESSION_PRESETS[level];
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const pageSizes = pdfDoc.getPages().map((p) => p.getSize());
-  const maxPixelDimension = computeMaxPixelDimension(pageSizes, preset.maxDpi);
+
+  // 無劣化の最適化を先に行う (重複は再圧縮も1回で済む)
+  stripMetadata(pdfDoc);
+  const duplicatesRemoved = deduplicateIdenticalImages(pdfDoc);
+
+  // 各画像の実効解像度から必要ピクセル数を求める。配置不明な画像は
+  // ページサイズ基準のフォールバックを使う。
+  const placements = analyzeImagePlacements(pdfDoc, preset.maxDpi);
+  const fallbackCap = computeMaxPixelDimension(pageSizes, preset.maxDpi);
+  const capFor = (ref: PDFRef): ImagePlacementCap =>
+    placements.get(ref.toString()) ?? { maxTargetWidth: fallbackCap, maxTargetHeight: fallbackCap };
 
   const images = collectImageInfo(pdfDoc);
-  const targets = images.filter((entry) => planImageCompression(entry.info, maxPixelDimension) !== null);
+  const targets = images.filter((entry) => {
+    const cap = capFor(entry.ref);
+    return planImageCompression(entry.info, cap.maxTargetWidth, cap.maxTargetHeight) !== null;
+  });
 
   let done = 0;
   let recompressed = 0;
   onProgress?.(0, targets.length);
 
   for (const entry of targets) {
-    const plan = planImageCompression(entry.info, maxPixelDimension)!;
+    const cap = capFor(entry.ref);
+    const plan = planImageCompression(entry.info, cap.maxTargetWidth, cap.maxTargetHeight)!;
     try {
       let request: ReencodeRequest | null = null;
       if (entry.info.filter === 'DCTDecode') {
@@ -500,15 +879,25 @@ export async function compressPdfBytes(
     onProgress?.(done, targets.length);
   }
 
-  if (recompressed === 0) {
-    return { bytes: pdfBytes, imagesFound: images.length, imagesRecompressed: 0, fellBack: true };
-  }
-
+  // 未圧縮ストリームの圧縮 (無劣化) を行ってから保存し、効果がある場合のみ採用する
+  compressUncompressedStreams(pdfDoc);
   const compressed = await pdfDoc.save({ useObjectStreams: true });
   if (compressed.length >= pdfBytes.length) {
-    return { bytes: pdfBytes, imagesFound: images.length, imagesRecompressed: recompressed, fellBack: true };
+    return {
+      bytes: pdfBytes,
+      imagesFound: images.length,
+      imagesRecompressed: recompressed,
+      duplicatesRemoved,
+      fellBack: true,
+    };
   }
-  return { bytes: compressed, imagesFound: images.length, imagesRecompressed: recompressed, fellBack: false };
+  return {
+    bytes: compressed,
+    imagesFound: images.length,
+    imagesRecompressed: recompressed,
+    duplicatesRemoved,
+    fellBack: false,
+  };
 }
 
 /** バイト数を読みやすい表記にする */
