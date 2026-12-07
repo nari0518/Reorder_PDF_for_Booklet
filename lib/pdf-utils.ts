@@ -14,7 +14,7 @@ export type PageData = {
   confirmedNumber: number;
 };
 
-function loadPdfJS(): Promise<any> {
+export function loadPdfJS(): Promise<any> {
   return new Promise((resolve, reject) => {
     if (typeof window === 'undefined') {
       reject(new Error('Browser environment only'));
@@ -305,5 +305,5 @@ export async function generatePdf(
     }
   }
 
-  return await newPdf.save();
+  return await newPdf.save({ useObjectStreams: true });
 }
