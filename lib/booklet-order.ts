@@ -58,7 +58,8 @@ export function assignBookletOrder(
   const numbered = pages.map((page) => {
     const k = page.originalPageIndex; // 0-based PDF page index
     const isFirstHalf = k < halfSpreads;
-    const sheetIndex = isFirstHalf ? k : k - halfSpreads; // 0-based sheet index
+    // 用紙の束を裏返して後半をスキャンするため、後半の用紙順は逆順になる (S-1 → 0)
+    const sheetIndex = isFirstHalf ? k : halfSpreads - 1 - (k - halfSpreads);
     const isOuter = preset === 'outer-first' ? isFirstHalf : !isFirstHalf;
 
     let pageNum: number;
