@@ -39,22 +39,22 @@ export interface CompressionPreset {
 
 export const COMPRESSION_PRESETS: Record<CompressionLevel, CompressionPreset> = {
   light: {
-    maxDpi: 300,
-    jpegQuality: 0.92,
-    label: '低圧縮 (高画質・最大300dpi相当)',
-    description: '劣化を最小限に抑えます。テキストはそのまま、大きすぎる画像だけを高品質に再圧縮します。',
+    maxDpi: 200,
+    jpegQuality: 0.80,
+    label: '低圧縮 (高画質・最大200dpi相当)',
+    description: '画質を優先しつつサイズを抑えます。テキストはそのまま、画像を再圧縮します。',
   },
   standard: {
-    maxDpi: 220,
-    jpegQuality: 0.85,
-    label: '推奨圧縮 (最大220dpi相当)',
-    description: '画質とサイズのバランス。迷ったらこれ。テキストはそのまま保持されます。',
+    maxDpi: 144,
+    jpegQuality: 0.65,
+    label: '推奨圧縮 (iLovePDF標準相当・最大144dpi)',
+    description: '画質と圧縮率のバランスが良い標準設定です。テキストはそのまま保持されます。',
   },
   strong: {
-    maxDpi: 150,
-    jpegQuality: 0.72,
-    label: '最大圧縮 (最大150dpi相当)',
-    description: 'サイズ優先。画像は粗くなりますが、テキストや線画は劣化しません。',
+    maxDpi: 96,
+    jpegQuality: 0.45,
+    label: '最大圧縮 (サイズ最優先・最大96dpi相当)',
+    description: 'ファイルサイズを大幅に削減します。画像は粗くなりますが、テキストや線画は劣化しません。',
   },
 };
 
@@ -108,10 +108,7 @@ export function planImageCompression(
   const targetWidth = Math.max(1, Math.round(info.width * scale));
   const targetHeight = Math.max(1, Math.round(info.height * scale));
 
-  if (info.filter === 'DCTDecode') {
-    // 既に適正サイズの JPEG を再エンコードすると劣化するだけなので触らない
-    if (scale > 0.98) return null;
-  } else {
+  if (info.filter !== 'DCTDecode') {
     // 非圧縮系: 写真のように Flate で圧縮しきれていない画像だけ JPEG 化する。
     // 線画など Flate で十分小さくなっている画像は無劣化のまま保持する。
     const rawBytes = info.width * info.height * info.components;
@@ -492,6 +489,10 @@ export function deduplicateIdenticalImages(pdfDoc: PDFDocument): number {
   const walk = (obj: unknown): void => {
     if (!obj || typeof obj !== 'object' || visited.has(obj as object)) return;
     visited.add(obj as object);
+    if (obj instanceof PDFStream) {
+      walk(obj.dict);
+      return;
+    }
     if (obj instanceof PDFDict) {
       for (const [key, value] of obj.entries()) {
         if (value instanceof PDFRef && duplicateToCanonical.has(value.toString())) {
