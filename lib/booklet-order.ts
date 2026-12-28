@@ -7,14 +7,14 @@ export const SCAN_ORDER_PRESETS: Record<
   { label: string; shortLabel: string; description: string }
 > = {
   'outer-first': {
-    label: '表（外側）を先にスキャン',
+    label: '表（外側）を先に全部スキャン → 次に裏',
     shortLabel: '表先スキャン',
-    description: '1枚目: 表紙＋裏表紙 (N / 1)、2枚目: 内側 (2 / N-1) の順でスキャンしたPDF',
+    description: '前半に全用紙の表側（N/1, N-2/3…）、後半に全用紙の裏側（2/N-1, 4/N-3…）をスキャンしたPDF',
   },
   'inner-first': {
-    label: '裏（内側）を先にスキャン',
+    label: '裏（内側）を先に全部スキャン → 次に表',
     shortLabel: '裏先スキャン',
-    description: '1枚目: 内側 (2 / N-1)、2枚目: 表紙＋裏表紙 (N / 1) の順でスキャンしたPDF',
+    description: '前半に全用紙の裏側（2/N-1, 4/N-3…）、後半に全用紙の表側（N/1, N-2/3…）をスキャンしたPDF',
   },
 };
 
@@ -53,11 +53,13 @@ export function assignBookletOrder(
   const N = totalSpreads * 2;
   const isRightBound = binding === 'right';
 
+  const halfSpreads = Math.ceil(totalSpreads / 2); // 用紙枚数 S
+
   const numbered = pages.map((page) => {
     const k = page.originalPageIndex; // 0-based PDF page index
-    const sheetIndex = Math.floor(k / 2); // 0-based sheet index
-    const isEvenSpread = k % 2 === 0;
-    const isOuter = preset === 'outer-first' ? isEvenSpread : !isEvenSpread;
+    const isFirstHalf = k < halfSpreads;
+    const sheetIndex = isFirstHalf ? k : k - halfSpreads; // 0-based sheet index
+    const isOuter = preset === 'outer-first' ? isFirstHalf : !isFirstHalf;
 
     let pageNum: number;
     if (isOuter) {
