@@ -6,6 +6,7 @@ import { Upload, FileText, Loader2, CheckCircle, Download, ChevronRight, Chevron
 import { extractPages, generatePdf, PageData } from '@/lib/pdf-utils';
 import { detectPageNumbersWithOcr } from '@/lib/ocr';
 import { compressPdfBytes, formatFileSize, COMPRESSION_PRESETS, CompressionLevel } from '@/lib/compress';
+import { assignBookletOrder, SCAN_ORDER_PRESETS, type ScanOrderPreset } from '@/lib/booklet-order';
 
 export default function App() {
   const [mounted, setMounted] = useState(false);
@@ -17,7 +18,9 @@ export default function App() {
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
   
   // Settings
-  const [splitBooklet, setSplitBooklet] = useState(false);
+  const [splitBooklet, setSplitBooklet] = useState(true);
+  const [sortMode, setSortMode] = useState<'booklet' | 'ocr'>('booklet');
+  const [scanPreset, setScanPreset] = useState<ScanOrderPreset>('outer-first');
   const [outputFormat, setOutputFormat] = useState<'single' | 'spread' | 'booklet'>('single');
   const [binding, setBinding] = useState<'left' | 'right'>('left');
   const [compressOutput, setCompressOutput] = useState(false);
@@ -109,36 +112,41 @@ export default function App() {
         setProgress({ current, total, message: `${total}ページ中${current}ページ目を抽出中...` });
       });
 
-      // 2. Detect page numbers.
-      //    テキストレイヤーから拾えたページは extractPages 内で検出済み。
-      //    残り (スキャン画像など) はブラウザ内 OCR で検出する。外部 API は使わない。
-      let updatedPages = [...extractedPages];
-      const needsOcr = updatedPages.some((p) => p.detectedNumber === -1);
-      if (needsOcr) {
-        setProgress({ current: 0, total: 100, message: 'OCRエンジンを読み込み中...（初回は数MBのダウンロードがあります）' });
-        try {
-          updatedPages = await detectPageNumbersWithOcr(updatedPages, (done, total) => {
-            setProgress({ current: done, total, message: `OCRでページ番号を検出中 (${total}ページ中 ${done}ページ完了)...` });
-          });
-        } catch (ocrError) {
-          // OCR が使えない環境でも、仮番号で確認画面に進めるようにする
-          console.error(ocrError);
-          alert('OCRエンジンの読み込みに失敗しました。ページ番号は仮番号が入るので、確認画面で手動で修正してください。');
+      // 2. Reorder pages
+      let updatedPages: PageData[];
+      if (sortMode === 'booklet') {
+        updatedPages = assignBookletOrder(extractedPages, scanPreset, binding);
+      } else {
+        // テキストレイヤーから拾えたページは extractPages 内で検出済み。
+        // 残り (スキャン画像など) はブラウザ内 OCR で検出する。外部 API は使わない。
+        updatedPages = [...extractedPages];
+        const needsOcr = updatedPages.some((p) => p.detectedNumber === -1);
+        if (needsOcr) {
+          setProgress({ current: 0, total: 100, message: 'OCRエンジンを読み込み中...（初回は数MBのダウンロードがあります）' });
+          try {
+            updatedPages = await detectPageNumbersWithOcr(updatedPages, (done, total) => {
+              setProgress({ current: done, total, message: `OCRでページ番号を検出中 (${total}ページ中 ${done}ページ完了)...` });
+            });
+          } catch (ocrError) {
+            // OCR が使えない環境でも、仮番号で確認画面に進めるようにする
+            console.error(ocrError);
+            alert('OCRエンジンの読み込みに失敗しました。ページ番号は仮番号が入るので、確認画面で手動で修正してください。');
+          }
         }
+
+        updatedPages = updatedPages.map((page, index) => ({
+          ...page,
+          confirmedNumber: page.detectedNumber !== -1 ? page.detectedNumber : index + 1,
+        }));
+
+        // Auto sort by confirmed number
+        updatedPages.sort((a, b) => {
+          if (a.confirmedNumber === -1 && b.confirmedNumber === -1) return a.originalPageIndex - b.originalPageIndex;
+          if (a.confirmedNumber === -1) return 1;
+          if (b.confirmedNumber === -1) return -1;
+          return a.confirmedNumber - b.confirmedNumber;
+        });
       }
-
-      updatedPages = updatedPages.map((page, index) => ({
-        ...page,
-        confirmedNumber: page.detectedNumber !== -1 ? page.detectedNumber : index + 1,
-      }));
-
-      // Auto sort by confirmed number
-      updatedPages.sort((a, b) => {
-        if (a.confirmedNumber === -1 && b.confirmedNumber === -1) return a.originalPageIndex - b.originalPageIndex;
-        if (a.confirmedNumber === -1) return 1;
-        if (b.confirmedNumber === -1) return -1;
-        return a.confirmedNumber - b.confirmedNumber;
-      });
 
       setPages(updatedPages);
       setStep(4);
@@ -147,6 +155,12 @@ export default function App() {
       alert('処理中にエラーが発生しました。');
       setStep(2);
     }
+  };
+
+  const applyBookletPreset = (preset: ScanOrderPreset) => {
+    setScanPreset(preset);
+    setSortMode('booklet');
+    setPages((prev) => assignBookletOrder(prev, preset, binding));
   };
 
   const handleNumberChange = (id: string, value: string) => {
@@ -325,18 +339,73 @@ export default function App() {
                     <h4 className="text-sm font-semibold uppercase tracking-wider text-stone-500 mb-4 flex items-center gap-2">
                        入力設定
                     </h4>
-                    <label className="flex items-start gap-3 p-4 rounded-xl border border-stone-200 hover:bg-stone-50 cursor-pointer transition-colors">
-                      <input 
-                        type="checkbox" 
-                        checked={splitBooklet}
-                        onChange={(e) => setSplitBooklet(e.target.checked)}
-                        className="mt-1 w-4 h-4 text-indigo-600 rounded border-stone-300 focus:ring-indigo-600"
-                      />
+                    <div className="space-y-4">
+                      <label className="flex items-start gap-3 p-4 rounded-xl border border-stone-200 hover:bg-stone-50 cursor-pointer transition-colors">
+                        <input 
+                          type="checkbox" 
+                          checked={splitBooklet}
+                          onChange={(e) => setSplitBooklet(e.target.checked)}
+                          className="mt-1 w-4 h-4 text-indigo-600 rounded border-stone-300 focus:ring-indigo-600"
+                        />
+                        <div>
+                          <p className="font-medium">見開きスキャンを分割</p>
+                          <p className="text-sm text-stone-500 mt-1">A3見開きでスキャンされたPDF（1枚にA4が2ページ）を中央で left / right に分割する場合にチェックしてください。</p>
+                        </div>
+                      </label>
+
                       <div>
-                        <p className="font-medium">見開きスキャンを分割</p>
-                        <p className="text-sm text-stone-500 mt-1">A3見開きでスキャンされたPDF（1枚にA4が2ページ）を中央で分割する場合にチェックしてください。</p>
+                        <label className="block text-sm font-medium text-stone-700 mb-2">並び替え方法</label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <button
+                            type="button"
+                            onClick={() => setSortMode('booklet')}
+                            className={`text-left p-3.5 rounded-xl border transition-colors ${
+                              sortMode === 'booklet'
+                                ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500'
+                                : 'border-stone-200 hover:bg-stone-50'
+                            }`}
+                          >
+                            <p className="font-medium text-sm">小冊子の構造から並び替え</p>
+                            <p className="text-xs text-stone-500 mt-1">PDFのページ番号と left / right から自動計算（高速・誤認識なし）</p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSortMode('ocr')}
+                            className={`text-left p-3.5 rounded-xl border transition-colors ${
+                              sortMode === 'ocr'
+                                ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500'
+                                : 'border-stone-200 hover:bg-stone-50'
+                            }`}
+                          >
+                            <p className="font-medium text-sm">OCR／テキストから検出</p>
+                            <p className="text-xs text-stone-500 mt-1">印字されたページ番号を読み取って並び替え</p>
+                          </button>
+                        </div>
                       </div>
-                    </label>
+
+                      {sortMode === 'booklet' && (
+                        <div className="space-y-2">
+                          <label className="block text-sm font-medium text-stone-700">スキャン順プリセット</label>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {(Object.entries(SCAN_ORDER_PRESETS) as [ScanOrderPreset, (typeof SCAN_ORDER_PRESETS)[ScanOrderPreset]][]).map(([key, preset]) => (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => setScanPreset(key)}
+                                className={`text-left p-3.5 rounded-xl border transition-colors ${
+                                  scanPreset === key
+                                    ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500'
+                                    : 'border-stone-200 hover:bg-stone-50'
+                                }`}
+                              >
+                                <p className="font-medium text-sm">{preset.label}</p>
+                                <p className="text-xs text-stone-500 mt-1">{preset.description}</p>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </section>
 
                   <section>
@@ -358,7 +427,7 @@ export default function App() {
                         </select>
                       </div>
 
-                      {outputFormat !== 'single' && (
+                      {(outputFormat !== 'single' || sortMode === 'booklet') && (
                         <div>
                           <label className="block text-sm font-medium text-stone-700 mb-1">綴じ方向</label>
                           <select
@@ -453,7 +522,21 @@ export default function App() {
                   <h2 className="text-lg font-semibold">ページ順序の確認</h2>
                   <p className="text-sm text-stone-500">検出されたページ番号を確認してください。サムネイルをタップすると拡大表示できます。必要に応じて編集・削除もできます。</p>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(Object.entries(SCAN_ORDER_PRESETS) as [ScanOrderPreset, (typeof SCAN_ORDER_PRESETS)[ScanOrderPreset]][]).map(([key, preset]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => applyBookletPreset(key)}
+                      className={`px-3 py-2 rounded-lg text-sm font-medium transition-colors border ${
+                        sortMode === 'booklet' && scanPreset === key
+                          ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
+                          : 'bg-white border-stone-200 hover:bg-stone-50 text-stone-700'
+                      }`}
+                    >
+                      {preset.shortLabel}
+                    </button>
+                  ))}
                   <button 
                     onClick={sortPages}
                     className="px-4 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-sm font-medium flex items-center gap-2 transition-colors"
