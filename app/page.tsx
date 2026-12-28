@@ -24,6 +24,7 @@ export default function App() {
   const [outputFormat, setOutputFormat] = useState<'single' | 'spread' | 'booklet'>('single');
   const [binding, setBinding] = useState<'left' | 'right'>('left');
   const [compressOutput, setCompressOutput] = useState(false);
+  const [compressionEngine, setCompressionEngine] = useState<'ilovepdf' | 'browser'>('ilovepdf');
   const [compressionLevel, setCompressionLevel] = useState<CompressionLevel>('standard');
 
   // Processing State
@@ -190,15 +191,42 @@ export default function App() {
       let duplicatesRemoved = 0;
 
       if (compressOutput) {
-        setProgress({ current: 0, total: 100, message: 'PDFを軽量化中...' });
-        const compressed = await compressPdfBytes(pdfBytes, compressionLevel, (current, total) => {
-          setProgress({ current, total, message: total > 0 ? `PDFを軽量化中 (画像 ${total}件中 ${current}件を再圧縮)...` : 'PDFを軽量化中...' });
-        });
-        pdfBytes = compressed.bytes;
-        compressionApplied = !compressed.fellBack;
-        compressionFellBack = compressed.fellBack;
-        imagesRecompressed = compressed.imagesRecompressed;
-        duplicatesRemoved = compressed.duplicatesRemoved;
+        let usedIlovePdf = false;
+        if (compressionEngine === 'ilovepdf') {
+          setProgress({ current: 50, total: 100, message: 'iLovePDF APIでPDFを軽量化中...' });
+          try {
+            const form = new FormData();
+            form.append('file', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), file.name || 'document.pdf');
+            form.append('level', compressionLevel);
+            const res = await fetch('/api/compress', { method: 'POST', body: form });
+            if (res.ok) {
+              const compressedBuffer = new Uint8Array(await res.arrayBuffer());
+              if (compressedBuffer.length < pdfBytes.length) {
+                pdfBytes = compressedBuffer;
+                compressionApplied = true;
+              } else {
+                compressionFellBack = true;
+              }
+              usedIlovePdf = true;
+            } else {
+              console.warn('iLovePDF API failed, falling back to browser compression:', res.status);
+            }
+          } catch (e) {
+            console.warn('iLovePDF API error, falling back to browser compression:', e);
+          }
+        }
+
+        if (!usedIlovePdf) {
+          setProgress({ current: 0, total: 100, message: 'PDFを軽量化中（ブラウザ内）...' });
+          const compressed = await compressPdfBytes(pdfBytes, compressionLevel, (current, total) => {
+            setProgress({ current, total, message: total > 0 ? `PDFを軽量化中 (画像 ${total}件中 ${current}件を再圧縮)...` : 'PDFを軽量化中...' });
+          });
+          pdfBytes = compressed.bytes;
+          compressionApplied = !compressed.fellBack;
+          compressionFellBack = compressed.fellBack;
+          imagesRecompressed = compressed.imagesRecompressed;
+          duplicatesRemoved = compressed.duplicatesRemoved;
+        }
       }
 
       const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
@@ -456,21 +484,31 @@ export default function App() {
                         </label>
 
                         {compressOutput && (
-                          <div className="mt-4 space-y-2">
-                            <label className="block text-sm font-medium text-stone-700 mb-1">軽量化レベル</label>
-                            <select
-                              value={compressionLevel}
-                              onChange={(e) => setCompressionLevel(e.target.value as CompressionLevel)}
-                              className="w-full rounded-lg border-stone-300 border p-2.5 focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
-                            >
-                              {(Object.entries(COMPRESSION_PRESETS) as [CompressionLevel, (typeof COMPRESSION_PRESETS)[CompressionLevel]][]).map(([key, preset]) => (
-                                <option key={key} value={key}>{preset.label}</option>
-                              ))}
-                            </select>
-                            <p className="text-sm text-stone-500">{COMPRESSION_PRESETS[compressionLevel].description}</p>
-                            <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-lg p-3">
-                              テキスト・ベクターは保持され、既に適正なサイズの画像は再圧縮しません（劣化防止）。重複画像の統合や、未圧縮ストリームの圧縮・不要なメタデータ除去といった劣化なしの最適化も併せて行います。透明マスク付き画像など一部の画像は再圧縮の対象外です。圧縮効果がない場合は通常の出力を自動で採用します。
-                            </p>
+                          <div className="mt-4 space-y-3">
+                            <div>
+                              <label className="block text-sm font-medium text-stone-700 mb-1">圧縮エンジン</label>
+                              <select
+                                value={compressionEngine}
+                                onChange={(e) => setCompressionEngine(e.target.value as 'ilovepdf' | 'browser')}
+                                className="w-full rounded-lg border-stone-300 border p-2.5 focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
+                              >
+                                <option value="ilovepdf">iLovePDF API（高圧縮・環境変数 ILOVEPDF_PUBLIC_KEY が必要）</option>
+                                <option value="browser">ブラウザ内圧縮（外部送信なし）</option>
+                              </select>
+                            </div>
+                            <div className="space-y-2">
+                              <label className="block text-sm font-medium text-stone-700 mb-1">軽量化レベル</label>
+                              <select
+                                value={compressionLevel}
+                                onChange={(e) => setCompressionLevel(e.target.value as CompressionLevel)}
+                                className="w-full rounded-lg border-stone-300 border p-2.5 focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 outline-none"
+                              >
+                                {(Object.entries(COMPRESSION_PRESETS) as [CompressionLevel, (typeof COMPRESSION_PRESETS)[CompressionLevel]][]).map(([key, preset]) => (
+                                  <option key={key} value={key}>{preset.label}</option>
+                                ))}
+                              </select>
+                              <p className="text-sm text-stone-500">{COMPRESSION_PRESETS[compressionLevel].description}</p>
+                            </div>
                           </div>
                         )}
                       </div>
